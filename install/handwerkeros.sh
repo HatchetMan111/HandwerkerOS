@@ -114,6 +114,12 @@ ask(){
   local var="$1" prompt="$2" def="${3:-}" validator="${4:-}" ans="" tries=0
   if ! interactive; then printf -v "$var" '%s' "$def"; return 0; fi
   while :; do
+    # Vorherige Ausgaben laufen durch die sed|tee-Pipeline (Latenz im
+    # Millisekundenbereich). Kurz warten, damit sie auf dem Terminal
+    # erscheinen, BEVOR der Prompt auf /dev/tty geschrieben wird -
+    # sonst landet der Prompt mitten in der vorherigen Infozeile und
+    # der Lauf wirkt haengend, obwohl er nur auf Eingabe wartet.
+    sleep 0.15
     printf '%s [%s]: ' "$prompt" "$def" > /dev/tty
     IFS= read -r ans < /dev/tty || ans=""
     ans="${ans:-$def}"
@@ -128,6 +134,7 @@ ask(){
 ask_secret(){
   local var="$1" prompt="$2" ans=""
   if ! interactive; then printf -v "$var" '%s' ""; return 0; fi
+  sleep 0.15
   printf '%s (leer = Zufalls-Passwort generieren): ' "$prompt" > /dev/tty
   IFS= read -rs ans < /dev/tty || ans=""
   printf '\n' > /dev/tty
@@ -146,6 +153,7 @@ ask_yesno(){
     return 0
   fi
   while :; do
+    sleep 0.15
     printf '%s [%s]: ' "$prompt" "$def" > /dev/tty
     IFS= read -r ans < /dev/tty || ans=""
     case "${ans:-$def}" in
@@ -729,6 +737,7 @@ do_uninstall(){
   warn "pct destroy loescht Container UND Daten (/opt/handwerkeros inkl. SQLite + Dateien)."
   local go=""
   if interactive; then
+    sleep 0.15
     printf 'Zum Bestaetigen "yes" eingeben: ' > /dev/tty
     IFS= read -r go < /dev/tty || go=""
     [ "$go" = "yes" ] || die "Abgebrochen (Eingabe war nicht 'yes')."
@@ -887,5 +896,5 @@ main(){
 # Exit-Code am Ende nicht durch den Prozess-Substitution-Puffer verloren gehen).
 # Prompt-Eingaben lesen aus /dev/tty und bleiben interaktiv nutzbar.
 set -o pipefail
-main "$@" 2>&1 | stdbuf -oL sed -E 's/(Passwort[[:space:]]*:[[:space:]]*).*/\1<redacted>/; s/(CT-root-PW[[:space:]]*:[[:space:]]*).*/\1<redacted>/' | tee -a "$LOG_FILE"
+main "$@" 2>&1 | stdbuf -oL sed -E 's/(Passwort[[:space:]]*:[[:space:]]*).*/\1<redacted>/; s/(CT-root-PW[[:space:]]*:[[:space:]]*).*/\1<redacted>/' | stdbuf -oL tee -a "$LOG_FILE"
 exit "${PIPESTATUS[0]}"
