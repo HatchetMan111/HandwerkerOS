@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2317  # Validator-Funktionen werden per Name (Callback) aufgerufen - keine echten Unreachable-Funde
 # =============================================================================
 #  HandwerkerOS – Proxmox-VE LXC-Installer (Host-Script, als root ausfuehren)
 # =============================================================================
@@ -65,7 +66,8 @@ APP_REF="${APP_REF:-main}"
 WEB_PORT=8080
 APP_DIR="/opt/handwerkeros"
 TS="$(date +%Y%m%d-%H%M%S)"
-LOG_FILE="/tmp/${APP_ID}-install-${TS}.log"
+LOG_FILE="$(mktemp "/tmp/${APP_ID}-install-XXXXXX" 2>/dev/null || echo "/tmp/${APP_ID}-install-${TS}.log")"
+chmod 600 "$LOG_FILE" 2>/dev/null || true
 
 # Defaults (ueber Prompt/Flags aenderbar)
 CT_HOSTNAME="handwerkeros"
@@ -101,9 +103,11 @@ warn(){ printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
 err(){ printf '%s[X]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 header(){ printf '\n%s%s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
 die(){ err "$*"; exit 1; }
+exec 9>/var/lock/handwerkeros-installer.lock
+flock -n 9 || die "Ein anderer handwerkeros-Installer laeuft bereits (Lock /var/lock/handwerkeros-installer.lock)."
 
-is_tty(){ [ -t 0 ] || [ -r /dev/tty ]; }
-interactive(){ [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; }
+is_tty(){ [ -t 0 ] || { [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; }; }
+interactive(){ [ "$ASSUME_YES" -eq 0 ] && is_tty; }
 
 # --------------------------------------------------------------- Eingaben
 ask(){
@@ -162,7 +166,7 @@ v_swap(){ v_range "$1" 0 16384; }
 v_id(){ v_range "$1" 100 999999999; }
 v_hostname(){ [[ "${1:-}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 v_storage(){ [[ "${1:-}" =~ ^[A-Za-z0-9._-]+$ ]]; }
-v_ref(){ [[ "${1:-}" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$1" != *".."* ]]; }
+v_ref(){ [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$1" != *".."* ]]; }
 v_repo_url(){
   # Nur https-URLs mit Whitelist-Zeichen: keine Shell-/sed-Sonderzeichen
   # (| & \ $ ` " ' ; Leerzeichen), weil die URL per sed ins Inner-Script
@@ -189,10 +193,9 @@ validate_or_die(){
 }
 
 gen_password(){
-  # nur [A-Za-z0-9] -> sicher fuer systemd-Override, sed und Shell-Deploy
-  local raw
-  raw="$(head -c 64 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 20)"
-  printf '%s' "$raw"
+  # 32 Hex-Zeichen (128 Bit) - nur [0-9a-f], sicher fuer systemd-Override, sed und Shell-Deploy.
+  # Bewusst ohne nachfolgende head-Kette (SIGPIPE/Pipefail-Race vermieden).
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-32
 }
 
 # --------------------------------------------------------------- Proxmox-Helfer
@@ -223,6 +226,13 @@ have_vztmpl_storage(){
   pveam list "$1" >/dev/null 2>&1
 }
 id_taken(){
+  # Clusterweit pruefen: pct/qm status sind node-lokal und sehen CTs/VMs
+  # auf anderen Nodes (und frisch angelegte, noch nicht im lokalen Cache
+  # sichtbare IDs) nicht. /cluster/resources listet alle VMs/CTs im Cluster.
+  if pvesh get /cluster/resources --type vm --output-format json 2>/dev/null \
+       | grep -qE "\"vmid\"[[:space:]]*:[[:space:]]*$1[,}]"; then
+    return 0
+  fi
   pct status "$1" >/dev/null 2>&1 || qm status "$1" >/dev/null 2>&1
 }
 get_next_ctid(){
@@ -231,6 +241,23 @@ get_next_ctid(){
   if ! v_id "${next:-}"; then next=100; fi
   while id_taken "$next"; do next=$((next + 1)); done
   printf '%s' "$next"
+}
+ensure_id_free(){
+  # Erneute Pruefung direkt vor dem Erstellen: Zwischen der Abfrage und
+  # pct create kann die ID vergeben worden sein (parallele Erstellung im
+  # Web-UI, anderes Cluster-Node, anderer Installer-Lauf). Interaktiv wird
+  # einfach die naechste freie ID vorgeschlagen statt abzubrechen.
+  local free_id=""
+  while id_taken "$CTID"; do
+    free_id="$(get_next_ctid)"
+    warn "CTID ${CTID} ist bereits belegt (evtl. parallel vergeben oder auf anderem Node vorhanden)."
+    if interactive; then
+      ask CTID "Neue Container-ID" "$free_id" v_id
+      validate_or_die v_id "$CTID" "Container-ID"
+    else
+      die "CTID ${CTID} bereits belegt. Naechste freie ID: ${free_id} - erneut mit --id ${free_id} starten."
+    fi
+  done
 }
 find_existing_ct(){
   local ct conf
@@ -243,25 +270,28 @@ find_existing_ct(){
   return 1
 }
 default_rootfs_storage(){
-  if have_storage "local-lvm"; then printf '%s' "local-lvm"
-  elif have_storage "local"; then printf '%s' "local"
-  else storages_list | head -n1; fi
+  local list
+  list="$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 && $3=="active"{print $1}')"
+  if printf '%s\n' "$list" | grep -qx "local-lvm"; then printf '%s' "local-lvm"
+  elif printf '%s\n' "$list" | grep -qx "local"; then printf '%s' "local"
+  else printf '%s\n' "$list" | head -n1; fi
 }
 
 download_template(){
   header "Debian-Template (pveam)"
   info "Aktualisiere Template-Liste (pveam update) ..."
   pveam update >/dev/null 2>&1 || warn "pveam update fehlgeschlagen (offline?) - nutze lokales Template, falls vorhanden."
-  local pv_major tmpl sorted
+  local pv_major tmpl sorted arch
+  arch="$(dpkg --print-architecture)"
   pv_major="$(pveversion 2>/dev/null | grep -o 'pve-manager/[0-9]*' | grep -o '[0-9]*$' || echo 8)"
   # PVE 8 -> debian-12-standard, PVE >= 9 -> debian-13-standard, sonst neueste verfuegbare
   if [ "$pv_major" -ge 9 ] 2>/dev/null; then
-    tmpl="$(pveam available --section system 2>/dev/null | awk '/debian-13-standard.*_amd64/ {print $2}' | sort -rV | head -n1 || true)"
+    tmpl="$(pveam available --section system 2>/dev/null | awk -v a="_${arch}" '/debian-13-standard/ && index($0,a) {print $2}' | sort -rV | head -n1 || true)"
   else
-    tmpl="$(pveam available --section system 2>/dev/null | awk '/debian-12-standard.*_amd64/ {print $2}' | sort -rV | head -n1 || true)"
+    tmpl="$(pveam available --section system 2>/dev/null | awk -v a="_${arch}" '/debian-12-standard/ && index($0,a) {print $2}' | sort -rV | head -n1 || true)"
   fi
   if [ -z "$tmpl" ]; then
-    sorted="$(pveam available --section system 2>/dev/null | awk '/debian-[0-9]+-standard.*_amd64/ {print $2}' | sort -rV || true)"
+    sorted="$(pveam available --section system 2>/dev/null | awk -v a="_${arch}" '/debian-[0-9]+-standard/ && index($0,a) {print $2}' | sort -rV || true)"
     tmpl="$(printf '%s\n' "$sorted" | head -n1)"
   fi
   [ -n "$tmpl" ] || die "Kein debian-*-standard Template in 'pveam available' gefunden. Bitte 'pveam update' manuell pruefen."
@@ -280,6 +310,7 @@ write_inner_script(){
   local target="$1"
   cat >"$target" <<'INNER'
 #!/usr/bin/env bash
+# shellcheck disable=SC2317  # rollback_on_exit wird per EXIT-Trap aufgerufen
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true
 export LC_ALL=C LANG=C
@@ -384,12 +415,23 @@ fi
 
 step "Anwendungscode von $REPO_URL (Ref: $APP_REF)"
 SRC_TMP="$(mktemp -d)"
-git clone --quiet --depth 1 --branch "$APP_REF" "$REPO_URL" "$SRC_TMP/src"
+git clone --quiet "$REPO_URL" "$SRC_TMP/src"
+git -C "$SRC_TMP/src" checkout --quiet "$APP_REF"
 APP_VERSION="$(cat "$SRC_TMP/src/VERSION" 2>/dev/null || echo unbekannt)"
 APP_COMMIT="$(git -C "$SRC_TMP/src" rev-parse --short HEAD 2>/dev/null || echo unbekannt)"
-# Code ersetzen, storage/ (DB + Dateien) bleibt immer unangetastet
-find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name storage -exec rm -rf {} +
+# Code ersetzen (Staging nach app.prev; storage/ bleibt immer unangetastet)
+rm -rf "$APP_DIR/app.prev"; mkdir -p "$APP_DIR/app.prev"
+shopt -s dotglob nullglob
+for entry in "$APP_DIR"/*; do
+  [ -e "$entry" ] || continue
+  case "$(basename "$entry")" in
+    storage|app.prev) ;;
+    *) mv "$entry" "$APP_DIR/app.prev/" ;;
+  esac
+done
+shopt -u dotglob nullglob
 cp -a "$SRC_TMP/src/." "$APP_DIR/"
+rm -rf "$APP_DIR/app.prev"
 printf 'version=%s\ncommit=%s\nref=%s\nmode=%s\ninstalled_at=%s\n' \
   "$APP_VERSION" "$APP_COMMIT" "$APP_REF" "$MODE" "$TS" > "$APP_DIR/.install-info"
 cleanup_tmp
@@ -446,9 +488,15 @@ INNER
 run_inner(){
   local inner="/tmp/${APP_ID}-inner-${TS}.sh"
   write_inner_script "$inner"
-  pct push "$CTID" "$inner" "/tmp/${APP_ID}-inner.sh" >/dev/null
+  chmod 600 "$inner"
+  pct push "$CTID" "$inner" "/tmp/${APP_ID}-inner.sh" --perms 0700 >/dev/null
+  rm -f "$inner"
   pct exec "$CTID" -- chmod +x "/tmp/${APP_ID}-inner.sh"
-  pct exec "$CTID" -- "/tmp/${APP_ID}-inner.sh"
+  if ! pct exec "$CTID" -- "/tmp/${APP_ID}-inner.sh"; then
+    pct exec "$CTID" -- rm -f "/tmp/${APP_ID}-inner.sh" >/dev/null 2>&1 || true
+    die "Inner-Installation im CT ${CTID} fehlgeschlagen (siehe Log oben)."
+  fi
+  pct exec "$CTID" -- rm -f "/tmp/${APP_ID}-inner.sh" >/dev/null 2>&1 || true
 }
 
 ensure_started(){
@@ -583,20 +631,45 @@ create_container(){
   else
     net0="name=net0,bridge=${BRIDGE},ip=dhcp,firewall=0"
   fi
-  pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_FILE}" \
-    --hostname "$CT_HOSTNAME" \
-    --description "${APP_NAME} - lokale Handwerker-Dokumentationsplattform" \
-    --unprivileged "$UNPRIVILEGED" \
-    --cores "$CORES" \
-    --memory "$MEMORY" \
-    --swap "$SWAP" \
-    --rootfs "${STORAGE}:${DISK}" \
-    --net0 "$net0" \
-    --onboot 1 \
-    --start 1 \
-    --password "$CT_PASSWORD" >/dev/null
+  ensure_id_free
+  local create_log="/tmp/${APP_ID}-pct-create-${TS}.log"
+  local attempt=1 free_id=""
+  while [ "$attempt" -le 5 ]; do
+    if pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_FILE}" \
+      --hostname "$CT_HOSTNAME" \
+      --description "${APP_NAME} - lokale Handwerker-Dokumentationsplattform" \
+      --unprivileged "$UNPRIVILEGED" \
+      --cores "$CORES" \
+      --memory "$MEMORY" \
+      --swap "$SWAP" \
+      --rootfs "${STORAGE}:${DISK}" \
+      --net0 "$net0" \
+      --onboot 1 \
+      --start 1 \
+      --password "$CT_PASSWORD" >"$create_log" 2>&1; then
+      break
+    fi
+    cat "$create_log" >&2
+    if grep -qi "already exists" "$create_log"; then
+      free_id="$(get_next_ctid)"
+      if interactive && [ "$attempt" -lt 5 ]; then
+        warn "CTID ${CTID} existiert bereits auf diesem Node - es geht mit einer freien ID weiter, kein Neustart nötig."
+        ask CTID "Neue Container-ID" "$free_id" v_id
+        validate_or_die v_id "$CTID" "Container-ID"
+        attempt=$((attempt + 1))
+        continue
+      fi
+      die "pct create: CTID ${CTID} bereits vergeben. Naechste freie ID: ${free_id} - Skript erneut mit --id ${free_id} starten (interaktiv fragt es die neue ID direkt ab)."
+    fi
+    die "pct create fehlgeschlagen (Details oben). Ggf. halb erzeugten CT loeschen: pct destroy ${CTID} --purge (danach pct list pruefen)."
+  done
+  [ "$attempt" -le 5 ] || die "pct create nach 5 Versuchen nicht erfolgreich (IDs belegt?)."
   ok "CT ${CTID} erstellt und gestartet."
-  sleep 3
+  local _try
+  for _try in $(seq 1 30); do
+    [ "$(pct status "$CTID" 2>/dev/null | awk '{print $2}')" = "running" ] && break
+    sleep 1
+  done
 }
 
 resolve_existing_ct(){
@@ -669,8 +742,10 @@ do_uninstall(){
 
 verify_and_summarize(){
   header "Verifikation"
-  pct exec "$CTID" -- systemctl is-active --quiet handwerkeros && ok "systemd-Dienst handwerkeros: aktiv"
-  pct exec "$CTID" -- curl -sf "http://127.0.0.1:${WEB_PORT}/health" >/dev/null && ok "Health-Endpoint erreichbar"
+  local rc=0
+  if pct exec "$CTID" -- systemctl is-active --quiet handwerkeros; then ok "systemd-Dienst handwerkeros: aktiv"; else err "systemd-Dienst handwerkeros NICHT aktiv"; rc=1; fi
+  if pct exec "$CTID" -- curl -sf "http://127.0.0.1:${WEB_PORT}/health" >/dev/null; then ok "Health-Endpoint erreichbar"; else err "Health-Endpoint NICHT erreichbar"; rc=1; fi
+  [ "$rc" -eq 0 ] || die "Verifikation fehlgeschlagen - kein Erfolgs-Summary. Logs: pct exec $CTID -- journalctl -u handwerkeros -n 60 --no-pager"
   local ip install_info
   ip="$(ct_ip)"
   install_info="$(pct exec "$CTID" -- cat "$APP_DIR/.install-info" 2>/dev/null || true)"
@@ -789,6 +864,7 @@ choose_menu(){
       *) die "Ungueltige Auswahl: $choice" ;;
     esac
   else
+    [ "$FLAGS_GIVEN" -eq 0 ] && die "Nicht-interaktiv und kein Modus angegeben - bitte --install/--update/--status/--uninstall setzen (kein stiller Install mit Defaults)."
     MODE="install"
   fi
 }
@@ -811,5 +887,5 @@ main(){
 # Exit-Code am Ende nicht durch den Prozess-Substitution-Puffer verloren gehen).
 # Prompt-Eingaben lesen aus /dev/tty und bleiben interaktiv nutzbar.
 set -o pipefail
-main "$@" 2>&1 | tee -a "$LOG_FILE"
+main "$@" 2>&1 | stdbuf -oL sed -E 's/(Passwort[[:space:]]*:[[:space:]]*).*/\1<redacted>/; s/(CT-root-PW[[:space:]]*:[[:space:]]*).*/\1<redacted>/' | tee -a "$LOG_FILE"
 exit "${PIPESTATUS[0]}"
