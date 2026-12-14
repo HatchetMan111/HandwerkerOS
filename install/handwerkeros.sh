@@ -114,13 +114,10 @@ ask(){
   local var="$1" prompt="$2" def="${3:-}" validator="${4:-}" ans="" tries=0
   if ! interactive; then printf -v "$var" '%s' "$def"; return 0; fi
   while :; do
-    # Vorherige Ausgaben laufen durch die sed|tee-Pipeline (Latenz im
-    # Millisekundenbereich). Kurz warten, damit sie auf dem Terminal
-    # erscheinen, BEVOR der Prompt auf /dev/tty geschrieben wird -
-    # sonst landet der Prompt mitten in der vorherigen Infozeile und
-    # der Lauf wirkt haengend, obwohl er nur auf Eingabe wartet.
-    sleep 0.15
-    printf '%s [%s]: ' "$prompt" "$def" > /dev/tty
+    # Prompt auf stdout: gleicher Kanal wie alle Infos (Reihenfolge bleibt
+    # erhalten, kein Verrutschen mehr). Die Log-Pipeline (tee -o0, s. u.)
+    # schreibt Teilzeilen sofort aufs Terminal. Gelesen wird von /dev/tty.
+    printf '%s [%s]: ' "$prompt" "$def"
     IFS= read -r ans < /dev/tty || ans=""
     ans="${ans:-$def}"
     if [ -n "$validator" ] && ! "$validator" "$ans"; then
@@ -134,10 +131,9 @@ ask(){
 ask_secret(){
   local var="$1" prompt="$2" ans=""
   if ! interactive; then printf -v "$var" '%s' ""; return 0; fi
-  sleep 0.15
-  printf '%s (leer = Zufalls-Passwort generieren): ' "$prompt" > /dev/tty
+  printf '%s (leer = Zufalls-Passwort generieren): ' "$prompt"
   IFS= read -rs ans < /dev/tty || ans=""
-  printf '\n' > /dev/tty
+  printf '\n'
   printf -v "$var" '%s' "$ans"
 }
 ask_yesno(){
@@ -153,8 +149,7 @@ ask_yesno(){
     return 0
   fi
   while :; do
-    sleep 0.15
-    printf '%s [%s]: ' "$prompt" "$def" > /dev/tty
+    printf '%s [%s]: ' "$prompt" "$def"
     IFS= read -r ans < /dev/tty || ans=""
     case "${ans:-$def}" in
       j|J|y|Y|ja|Ja|JA) printf -v "$var" '1'; return 0 ;;
@@ -233,6 +228,93 @@ have_vztmpl_storage(){
   # Fallback, falls diese pvesm-Option auf der Version nicht existiert:
   pveam list "$1" >/dev/null 2>&1
 }
+storages_with_content(){
+  # $1 = Content-Typ (rootdir | vztmpl | ...); nur aktive Storages, 1 pro Zeile.
+  pvesm status --content "$1" 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}' || true
+}
+storage_valid_for(){
+  # $1 = Storage-Name, $2 = benoetigter Content-Typ
+  local list
+  list="$(storages_with_content "$2")"
+  if [ -n "$list" ]; then
+    printf '%s\n' "$list" | grep -qx -- "$1"
+    return $?
+  fi
+  # Fallback, falls pvesm --content auf dieser Version leer bleibt:
+  if [ "$2" = "vztmpl" ]; then have_vztmpl_storage "$1"; else have_storage "$1"; fi
+}
+default_storage_for(){
+  # $1 = Content-Typ, $2 = Preset (Env/Flag, darf leer sein) -> Preset,
+  # sonst local-lvm > local > templates aus der gueltigen Liste, sonst erste Zeile.
+  local list cand
+  list="$(storages_with_content "$1")"
+  [ -z "$list" ] && list="$(storages_list)"
+  if [ -n "${2:-}" ] && printf '%s\n' "$list" | grep -qx -- "$2"; then printf '%s' "$2"; return 0; fi
+  for cand in local-lvm local templates; do
+    if printf '%s\n' "$list" | grep -qx -- "$cand"; then printf '%s' "$cand"; return 0; fi
+  done
+  printf '%s' "$(printf '%s\n' "$list" | head -n1)"
+}
+ask_storage_choice(){
+  # $1 = Zielvariable, $2 = Prompt-Label, $3 = Content-Typ, $4 = Preset (Env/Flag)
+  # Interaktiv: nummerierte Auswahl NUR gueltiger Storages (Nummer oder Name
+  # eingebbar), ungueltige Eingabe -> Warnung + erneute Abfrage statt spaeterer
+  # Abbruch nach allen folgenden Fragen. Nicht-interaktiv: Preset/Default,
+  # ungueltiges Preset -> sofortiger Abbruch mit gueltiger Liste.
+  local var="$1" prompt="$2" content="$3" preset="${4:-}"
+  local list def ans="" chosen="" tries=0 i=0 idx=-1 def_idx=1 name=""
+  local options=()
+  list="$(storages_with_content "$content")"
+  if [ -z "$list" ]; then
+    # Keine Content-Liste moeglich (alte pvesm-Version?): freie Eingabe wie bisher.
+    def="$(default_storage_for "$content" "$preset")"
+    ask "$var" "$prompt" "${preset:-$def}" v_storage
+    return 0
+  fi
+  mapfile -t options <<< "$list"
+  def="$(default_storage_for "$content" "$preset")"
+  for i in "${!options[@]}"; do
+    [ "${options[$i]}" = "$def" ] && def_idx=$((i + 1))
+  done
+  if ! interactive; then
+    if [ -n "$preset" ] && ! printf '%s\n' "$list" | grep -qx -- "$preset"; then
+      die "${prompt} '${preset}' ist fuer Content '${content}' ungueltig. Gueltige Storages (${content}): $(printf '%s ' "${options[@]}")"
+    fi
+    printf -v "$var" '%s' "${preset:-$def}"
+    return 0
+  fi
+  if [ -n "$preset" ] && ! printf '%s\n' "$list" | grep -qx -- "$preset"; then
+    warn "${prompt} '${preset}' kann kein '${content}' - bitte aus der gueltigen Liste unten waehlen."
+  fi
+  while [ "$tries" -lt 5 ]; do
+    i=1
+    for name in "${options[@]}"; do
+      if [ "$name" = "$def" ]; then
+        printf '  %d) %s  (Standard)\n' "$i" "$name"
+      else
+        printf '  %d) %s\n' "$i" "$name"
+      fi
+      i=$((i + 1))
+    done
+    printf '%s [%s] (Nummer oder Name): ' "$prompt" "$def_idx"
+    IFS= read -r ans < /dev/tty || ans=""
+    ans="${ans:-$def_idx}"
+    if v_uint "$ans"; then
+      idx=$((ans - 1))
+      if [ "$idx" -ge 0 ] && [ "$idx" -lt "${#options[@]}" ]; then
+        chosen="${options[$idx]}"
+        break
+      fi
+    elif printf '%s\n' "$list" | grep -qx -- "$ans"; then
+      chosen="$ans"
+      break
+    fi
+    tries=$((tries + 1))
+    warn "Ungueltige Auswahl '${ans}' fuer ${prompt} (braucht '${content}'). Gueltig: $(printf '%s ' "${options[@]}")"
+  done
+  [ -n "$chosen" ] || die "${prompt}: keine gueltige Auswahl nach 5 Versuchen - Abbruch."
+  printf -v "$var" '%s' "$chosen"
+}
 id_taken(){
   # Clusterweit pruefen: pct/qm status sind node-lokal und sehen CTs/VMs
   # auf anderen Nodes (und frisch angelegte, noch nicht im lokalen Cache
@@ -277,14 +359,6 @@ find_existing_ct(){
   done
   return 1
 }
-default_rootfs_storage(){
-  local list
-  list="$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 && $3=="active"{print $1}')"
-  if printf '%s\n' "$list" | grep -qx "local-lvm"; then printf '%s' "local-lvm"
-  elif printf '%s\n' "$list" | grep -qx "local"; then printf '%s' "local"
-  else printf '%s\n' "$list" | head -n1; fi
-}
-
 download_template(){
   header "Debian-Template (pveam)"
   info "Aktualisiere Template-Liste (pveam update) ..."
@@ -538,7 +612,7 @@ ct_ip(){
 # --------------------------------------------------------------- Modi
 collect_install_params(){
   header "${APP_NAME} - Installationsparameter"
-  local def_id def_storage def_net def_priv ans_priv net_ans
+  local def_id def_net def_priv ans_priv net_ans
   def_id="$(get_next_ctid)"
   [ -n "$FORCE_ID" ] && def_id="$FORCE_ID"
   ask CTID "Container-ID" "$def_id" v_id
@@ -551,12 +625,14 @@ collect_install_params(){
   ask DISK "Disk-Groesse in GB (16 empfohlen, Fotos wachsen)" "$DISK" v_disk
   ask SWAP "Swap in MB" "$SWAP" v_swap
 
-  def_storage="$(default_rootfs_storage)"
-  info "Verfuegbare Storage: $(storages_list | tr '\n' ' ')"
-  ask STORAGE "Rootfs-Storage (CT-Disk, z. B. local-lvm)" "${STORAGE:-$def_storage}" v_storage
-  info "Template-Storage muss 'vztmpl' koennen (oft 'local', NICHT local-lvm)."
-  ask TEMPLATE_STORAGE "Template-Storage (pveam)" "$TEMPLATE_STORAGE" v_storage
+  # Storage-Auswahl: nur Storages mit dem jeweils benoetigten Content werden
+  # angeboten (rootdir fuer die CT-Disk, vztmpl fuer pveam-Templates) und
+  # die Auswahl wird sofort geprueft - ein Vertipper (z. B. local-lvm als
+  # Template-Storage) fuehrt zur Wiederholung, nicht zum spaeteren Abbruch.
+  ask_storage_choice STORAGE "Rootfs-Storage" "rootdir" "$STORAGE"
+  ask_storage_choice TEMPLATE_STORAGE "Template-Storage" "vztmpl" "$TEMPLATE_STORAGE"
 
+  info "Vorhandene Bridges: $(ip -br link show type bridge 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
   ask BRIDGE "Netzwerk-Bridge" "$BRIDGE" v_storage
   # Defaults spiegeln bereits per Flag gesetzte Werte (z. B. --static-ip / --privileged),
   # damit Abfragen gesetzte Werte nicht stillschweigend mit dem Standard ueberschreiben.
@@ -737,8 +813,7 @@ do_uninstall(){
   warn "pct destroy loescht Container UND Daten (/opt/handwerkeros inkl. SQLite + Dateien)."
   local go=""
   if interactive; then
-    sleep 0.15
-    printf 'Zum Bestaetigen "yes" eingeben: ' > /dev/tty
+    printf 'Zum Bestaetigen "yes" eingeben: '
     IFS= read -r go < /dev/tty || go=""
     [ "$go" = "yes" ] || die "Abgebrochen (Eingabe war nicht 'yes')."
   else
@@ -767,8 +842,18 @@ verify_and_summarize(){
   echo " Health      : http://${ip}:${WEB_PORT}/health"
   if [ "$MODE" = "install" ]; then
     echo " Login       : Benutzername admin"
-    echo " Passwort    : ${ADMIN_PASSWORD}"
-    echo " CT-root-PW  : ${CT_PASSWORD}  (Konsole/SSH im CT)"
+    # Passwoerter nur aufs Terminal schreiben, nie ins Log (LOG_FILE wird
+    # von tee aus stdout gespeist). Ohne Terminal (z. B. Cron/Redirect)
+    # Fallback auf stdout, damit sie nicht verloren gehen.
+    if { printf '' > /dev/tty; } 2>/dev/null; then
+      sleep 0.15
+      { printf ' Passwort    : %s\n' "$ADMIN_PASSWORD"
+        printf ' CT-root-PW  : %s  (Konsole/SSH im CT)\n' "$CT_PASSWORD"; } > /dev/tty
+      echo " Passwort/PW : stehen nur oben im Terminal (bewusst nicht im Log)"
+    else
+      echo " Passwort    : ${ADMIN_PASSWORD}"
+      echo " CT-root-PW  : ${CT_PASSWORD}  (Konsole/SSH im CT)"
+    fi
     echo " >>> Admin-Passwort nach 1. Login unbedingt aendern!"
   fi
   [ -n "$install_info" ] && { echo " Install-Info:"; printf '%s\n' "$install_info" | sed 's/^/   /'; }
@@ -894,7 +979,13 @@ main(){
 
 # Logging via Pipeline (statt exec >(tee ...), damit Fehlermeldungen +
 # Exit-Code am Ende nicht durch den Prozess-Substitution-Puffer verloren gehen).
+# WICHTIG: Einzige Stufe "tee" mit -o0 (unbuffered): schreibt auch
+# Teilzeilen (Prompts ohne Newline) sofort aufs Terminal. Eine
+# vorgeschaltete sed-Stufe wuerde Teilzeilen bis zum Newline puffern
+# (Prompt unsichtbar = scheinbarer Haenger) und hat ausserdem Passwoerter
+# auf dem Terminal mit-redacted. Passwortschutz daher an der Quelle:
+# verify_and_summarize() schreibt Passwoerter nur auf /dev/tty, nie ins Log.
 # Prompt-Eingaben lesen aus /dev/tty und bleiben interaktiv nutzbar.
 set -o pipefail
-main "$@" 2>&1 | stdbuf -oL sed -E 's/(Passwort[[:space:]]*:[[:space:]]*).*/\1<redacted>/; s/(CT-root-PW[[:space:]]*:[[:space:]]*).*/\1<redacted>/' | stdbuf -oL tee -a "$LOG_FILE"
+main "$@" 2>&1 | stdbuf -o0 tee -a "$LOG_FILE"
 exit "${PIPESTATUS[0]}"
